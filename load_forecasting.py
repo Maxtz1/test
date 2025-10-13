@@ -37,6 +37,8 @@ class SeasonalWeightedAverageModel:
     min_global_search_step: float = 0.025
     global_search_max_weight: float = 1.5
 
+    SERIALISATION_VERSION = 1
+
     def fit(self, records: Sequence[DailyRecord]) -> None:
         """Search for weights whose back-test accuracy clears the target."""
 
@@ -108,6 +110,64 @@ class SeasonalWeightedAverageModel:
 
     def _apply_weights(self, weights: tuple[float, float, float]) -> None:
         self.last_day_weight, self.weekday_weight, self.recent_mean_weight = weights
+
+    # ------------------------------------------------------------------
+    # Persistence helpers
+
+    def to_dict(self) -> Dict[str, float]:
+        return {
+            "last_day_weight": float(self.last_day_weight),
+            "weekday_weight": float(self.weekday_weight),
+            "recent_mean_weight": float(self.recent_mean_weight),
+            "target_accuracy": float(self.target_accuracy),
+            "validation_days": int(self.validation_days),
+            "max_refinements": int(self.max_refinements),
+            "initial_search_span": float(self.initial_search_span),
+            "global_search_step": float(self.global_search_step),
+            "min_global_search_step": float(self.min_global_search_step),
+            "global_search_max_weight": float(self.global_search_max_weight),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "SeasonalWeightedAverageModel":
+        params = dict(payload)
+        known_keys = {
+            "last_day_weight",
+            "weekday_weight",
+            "recent_mean_weight",
+            "target_accuracy",
+            "validation_days",
+            "max_refinements",
+            "initial_search_span",
+            "global_search_step",
+            "min_global_search_step",
+            "global_search_max_weight",
+        }
+        filtered = {key: params[key] for key in known_keys if key in params}
+        return cls(**filtered)  # type: ignore[arg-type]
+
+    def save(self, path: Path) -> None:
+        data = {
+            "version": self.SERIALISATION_VERSION,
+            "model": "SeasonalWeightedAverageModel",
+            "parameters": self.to_dict(),
+        }
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "SeasonalWeightedAverageModel":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError("Invalid weight file format")
+        version = raw.get("version", 1)
+        if version != cls.SERIALISATION_VERSION:
+            raise ValueError(f"Unsupported weight file version: {version}")
+        params = raw.get("parameters")
+        if not isinstance(params, Mapping):
+            raise ValueError("Missing model parameters in weight file")
+        return cls.from_dict(params)
 
 
 @dataclass
@@ -355,6 +415,8 @@ def forecast(
     *,
     model: Optional[SeasonalWeightedAverageModel] = None,
     max_training_attempts: int = 5,
+    weights_path: Optional[Path] = None,
+    persist_weights: bool = True,
 ) -> List[ForecastResult]:
     rows = _ensure_sequence(data)
     records = _records_from_rows(rows)
@@ -364,7 +426,14 @@ def forecast(
     training_records = records[:-evaluation_days]
     evaluation_records = records[-evaluation_days:]
 
-    model = model or SeasonalWeightedAverageModel()
+    if model is None:
+        if weights_path and weights_path.exists():
+            try:
+                model = SeasonalWeightedAverageModel.load(weights_path)
+            except Exception as exc:  # pragma: no cover - defensive
+                raise RuntimeError(f"无法从 {weights_path} 读取模型权重: {exc}") from exc
+        else:
+            model = SeasonalWeightedAverageModel()
 
     attempt = 0
     best_results: Optional[List[ForecastResult]] = None
@@ -393,6 +462,8 @@ def forecast(
 
         worst_result = min(results, key=lambda res: res.accuracy)
         if worst_result.accuracy >= MIN_REQUIRED_ACCURACY:
+            if weights_path and persist_weights:
+                model.save(weights_path)
             return results
 
         attempt_best = min(res.accuracy for res in results)
@@ -493,6 +564,16 @@ def run_cli(argv: Optional[Iterable[str]] = None) -> None:
         action="store_true",
         help="使用内置的演示数据",
     )
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        help="可选的模型权重 JSON 文件路径",
+    )
+    parser.add_argument(
+        "--no-save-weights",
+        action="store_true",
+        help="仅加载权重而不在训练后保存",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -503,7 +584,12 @@ def run_cli(argv: Optional[Iterable[str]] = None) -> None:
     else:
         raise SystemExit("请提供 --data 或者使用 --demo")
 
-    results = forecast(dataset, evaluation_days=args.evaluation_days)
+    results = forecast(
+        dataset,
+        evaluation_days=args.evaluation_days,
+        weights_path=args.weights,
+        persist_weights=not args.no_save_weights,
+    )
     save_results(results, args.output)
 
 
