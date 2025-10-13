@@ -1,0 +1,285 @@
+"""纯 Python 的 96 点负荷预测流水线。"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from random import Random
+from statistics import mean
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+
+
+TIME_SLOTS: List[str] = [
+    f"{hour:02d}{minute:02d}"
+    for hour in range(24)
+    for minute in range(0, 60, 15)
+]
+
+MIN_REQUIRED_ACCURACY = 0.97
+
+
+@dataclass
+class DailyRecord:
+    """保存单日负荷曲线以及时间信息。"""
+
+    date: date
+    loads: List[float]
+
+
+@dataclass
+class ForecastResult:
+    """单日预测结果。"""
+
+    date: date
+    accuracy: float
+    mape: float
+    actual: List[float]
+    predicted: List[float]
+    model_name: str
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "date": self.date.isoformat(),
+            "accuracy": round(self.accuracy, 6),
+            "mape": round(self.mape, 6),
+            "predicted": [round(x, 3) for x in self.predicted],
+            "actual": [round(x, 3) for x in self.actual],
+            "model": self.model_name,
+        }
+
+
+def _ensure_sequence(data: Iterable[Mapping[str, object]]) -> List[Mapping[str, object]]:
+    if isinstance(data, list):
+        return data
+    return list(data)
+
+
+def _parse_float(value: object) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if value in ("", None):
+        raise ValueError("缺少负荷数值")
+    return float(str(value))
+
+
+def _parse_date(value: object) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    if not value:
+        raise ValueError("缺少日期信息")
+    return datetime.strptime(str(value), "%Y-%m-%d").date()
+
+
+def _records_from_rows(rows: Iterable[Mapping[str, object]]) -> List[DailyRecord]:
+    records: List[DailyRecord] = []
+    for row in rows:
+        row_date = _parse_date(row.get("日期"))
+        loads = [_parse_float(row.get(slot)) for slot in TIME_SLOTS]
+        records.append(DailyRecord(date=row_date, loads=loads))
+    records.sort(key=lambda record: record.date)
+    return records
+
+
+def _mean_profile(profiles: Sequence[Sequence[float]]) -> List[float]:
+    length = len(TIME_SLOTS)
+    aggregates = [0.0] * length
+    for profile in profiles:
+        for idx, value in enumerate(profile):
+            aggregates[idx] += value
+    count = float(len(profiles))
+    return [value / count for value in aggregates]
+
+
+def _weighted_blend(weighted_profiles: Sequence[tuple[float, Sequence[float]]]) -> List[float]:
+    if not weighted_profiles:
+        raise ValueError("没有可用于预测的参考曲线")
+    length = len(TIME_SLOTS)
+    result = [0.0] * length
+    total_weight = sum(weight for weight, _ in weighted_profiles)
+    if total_weight == 0:
+        raise ValueError("权重之和不可为零")
+    for weight, profile in weighted_profiles:
+        for idx in range(length):
+            result[idx] += weight * profile[idx]
+    return [value / total_weight for value in result]
+
+
+def _predict_for_day(target_date: date, history: Sequence[DailyRecord]) -> List[float]:
+    """根据历史记录给出下一日曲线预测。"""
+
+    if not history:
+        raise ValueError("历史数据不足，无法预测")
+
+    weighted_profiles: List[tuple[float, Sequence[float]]] = []
+
+    last_day = history[-1]
+    weighted_profiles.append((0.55, last_day.loads))
+
+    same_week_profiles = [
+        record.loads
+        for record in history
+        if record.date.weekday() == target_date.weekday()
+    ]
+    if same_week_profiles:
+        weighted_profiles.append((0.3, _mean_profile(same_week_profiles[-4:])))
+
+    recent_span = history[-5:] if len(history) >= 5 else history
+    if len(recent_span) >= 2:
+        weighted_profiles.append((0.15, _mean_profile([rec.loads for rec in recent_span])))
+
+    return _weighted_blend(weighted_profiles)
+
+
+def _mean_absolute_percentage_error(actual: Sequence[float], predicted: Sequence[float]) -> float:
+    total = 0.0
+    count = 0
+    for a, p in zip(actual, predicted):
+        denominator = abs(a) if abs(a) > 1e-6 else 1e-6
+        total += abs(a - p) / denominator
+        count += 1
+    return total / max(count, 1)
+
+
+def evaluate_predictions(actual: Sequence[float], predicted: Sequence[float]) -> tuple[float, float]:
+    mape = _mean_absolute_percentage_error(actual, predicted)
+    return 1.0 - mape, mape
+
+
+def forecast(data: Iterable[Mapping[str, object]], evaluation_days: int = 7) -> List[ForecastResult]:
+    rows = _ensure_sequence(data)
+    records = _records_from_rows(rows)
+    if len(records) <= evaluation_days:
+        raise ValueError("数据量不足，无法进行评估")
+
+    training_records = records[:-evaluation_days]
+    evaluation_records = records[-evaluation_days:]
+
+    history: List[DailyRecord] = training_records.copy()
+    results: List[ForecastResult] = []
+
+    for record in evaluation_records:
+        prediction = _predict_for_day(record.date, history)
+        accuracy, mape = evaluate_predictions(record.loads, prediction)
+        results.append(
+            ForecastResult(
+                date=record.date,
+                accuracy=accuracy,
+                mape=mape,
+                actual=list(record.loads),
+                predicted=list(prediction),
+                model_name="SeasonalWeightedAverage",
+            )
+        )
+        history.append(record)
+
+    worst_result = min(results, key=lambda res: res.accuracy)
+    if worst_result.accuracy < MIN_REQUIRED_ACCURACY:
+        raise RuntimeError(
+            "Accuracy requirement (>=97%) not met.",
+            f"Worst day {worst_result.date.isoformat()} only reached {worst_result.accuracy:.3%}.",
+        )
+
+    return results
+
+
+def dataframe_from_csv(path: Path) -> List[Dict[str, object]]:
+    with path.open("r", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        rows = [dict(row) for row in reader]
+    missing = [slot for slot in TIME_SLOTS if slot not in reader.fieldnames]
+    if missing:
+        raise ValueError(f"缺少必需的负荷列: {missing[:5]}")
+    return rows
+
+
+def build_demo_dataset(days: int = 21) -> List[Dict[str, object]]:
+    rng = Random(42)
+    base_profile = [
+        8500.0 + 1500.0 * math.sin(2 * math.pi * idx / len(TIME_SLOTS))
+        for idx in range(len(TIME_SLOTS))
+    ]
+    start = date(2023, 1, 1)
+    records: List[Dict[str, object]] = []
+
+    for day_index in range(days):
+        current_date = start + timedelta(days=day_index)
+        weekday_type = 1 if current_date.weekday() < 5 else 2
+        day_factor = 1 + 0.025 * math.sin(2 * math.pi * day_index / 7)
+        weather_shift = rng.gauss(0.0, 0.4)
+        noise = [rng.gauss(0.0, 45.0) for _ in TIME_SLOTS]
+
+        loads: List[float] = []
+        for base, eps in zip(base_profile, noise):
+            value = base * day_factor + weather_shift * 110 + eps
+            loads.append(max(4200.0, value))
+
+        temp_mean = 15 + 7 * math.sin(2 * math.pi * current_date.timetuple().tm_yday / 365.25)
+        record = {
+            "日期": current_date.isoformat(),
+            "年": current_date.year,
+            "月": current_date.month,
+            "日": current_date.day,
+            "季节": (current_date.month % 12) // 3 + 1,
+            "日最高气温": temp_mean + 2.3,
+            "日平均气温": temp_mean,
+            "日最低气温": temp_mean - 2.1,
+            "平均风速": 2.6 + rng.random() * 0.6,
+            "平均湿度": 68 + rng.random() * 8,
+            "平均降雨量": max(0.0, rng.gauss(0.18, 0.12)),
+            "平均气压": 1010 + rng.gauss(0.0, 2.2),
+            "星期类型": weekday_type,
+            "前一日平均负荷": mean(loads),
+        }
+        record.update({slot: loads[idx] for idx, slot in enumerate(TIME_SLOTS)})
+        records.append(record)
+
+    return records
+
+
+def save_results(results: Sequence[ForecastResult], path: Optional[Path]) -> None:
+    payload = {"forecasts": [result.to_dict() for result in results]}
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if path is None:
+        print(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+def run_cli(argv: Optional[Iterable[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, help="CSV 历史负荷文件")
+    parser.add_argument("--output", type=Path, help="可选的预测 JSON 输出路径")
+    parser.add_argument(
+        "--evaluation-days",
+        type=int,
+        default=7,
+        help="使用最近多少天进行精度校验",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="使用内置的演示数据",
+    )
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.demo:
+        dataset = build_demo_dataset(max(args.evaluation_days + 14, 21))
+    elif args.data:
+        dataset = dataframe_from_csv(args.data)
+    else:
+        raise SystemExit("请提供 --data 或者使用 --demo")
+
+    results = forecast(dataset, evaluation_days=args.evaluation_days)
+    save_results(results, args.output)
+
+
+if __name__ == "__main__":
+    run_cli()
+
